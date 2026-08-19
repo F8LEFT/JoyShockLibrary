@@ -587,14 +587,28 @@ public:
 		memset(stick_cal_y_r, 0, sizeof(stick_cal_y_r));
 
 
-		if (!get_spi_data(0x6020, 0x18, factory_sensor_cal)) { return false; }
-		if (!get_spi_data(0x603D, 0x12, factory_stick_cal)) { return false; }
-		if (!get_spi_data(0x6050, 0xC, device_colours)) { return false; }
-		if (!get_spi_data(0x6080, 0x6, sensor_model)) { return false; }
-		if (!get_spi_data(0x6086, 0x12, stick_model)) { return false; }
-		if (!get_spi_data(0x6098, 0x12, &stick_model[0x12])) { return false; }
-		if (!get_spi_data(0x8010, 0x16, user_stick_cal)) { return false; }
-		if (!get_spi_data(0x8026, 0x1A, user_sensor_cal)) { return false; }
+		if (!get_spi_data(0x6020, 0x18, factory_sensor_cal) ||
+			!get_spi_data(0x603D, 0x12, factory_stick_cal) ||
+			!get_spi_data(0x6050, 0xC, device_colours) ||
+			!get_spi_data(0x6080, 0x6, sensor_model) ||
+			!get_spi_data(0x6086, 0x12, stick_model) ||
+			!get_spi_data(0x6098, 0x12, &stick_model[0x12]) ||
+			!get_spi_data(0x8010, 0x16, user_stick_cal) ||
+			!get_spi_data(0x8026, 0x1A, user_sensor_cal)) {
+			// A controller can keep sending standard reports while dropping an SPI
+			// response. Keep the device usable with neutral factory-scale defaults;
+			// continuous gyro calibration still corrects the resting bias.
+			const uint16_t default_stick[3] = { 0, 2048, 4095 };
+			memcpy(stick_cal_x_l, default_stick, sizeof(default_stick));
+			memcpy(stick_cal_y_l, default_stick, sizeof(default_stick));
+			memcpy(stick_cal_x_r, default_stick, sizeof(default_stick));
+			memcpy(stick_cal_y_r, default_stick, sizeof(default_stick));
+			acc_cal_coeff[0] = acc_cal_coeff[1] = acc_cal_coeff[2] = 4.0f / 16384.0f;
+			gyro_cal_coeff[0] = gyro_cal_coeff[1] = gyro_cal_coeff[2] = 936.0f / 13371.0f;
+			initialised = true;
+			printf("SPI calibration unavailable for %s; using safe defaults.\n", name.c_str());
+			return true;
+		}
 
 
 		// get stick calibration data:
@@ -739,6 +753,7 @@ public:
 		//hex_dump(reinterpret_cast<unsigned char*>(sensor_cal[0]), 6);
 		//hex_dump(reinterpret_cast<unsigned char*>(sensor_cal[1]), 6);
 
+		initialised = true;
 		return true;
 	}
 
@@ -1481,9 +1496,10 @@ public:
 
 	// SPI (@CTCaer):
 	bool get_spi_data(uint32_t offset, const uint8_t read_len, uint8_t *test_buf) {
-		int res;
 		uint8_t buf[0x100];
-		while (1) {
+		constexpr int max_command_attempts = 3;
+		constexpr int max_reports_per_attempt = 120;
+		for (int command_attempt = 0; command_attempt < max_command_attempts; ++command_attempt) {
 			memset(buf, 0, sizeof(buf));
 			auto hdr = (brcm_hdr *)buf;
 			auto pkt = (brcm_cmd_01 *)(hdr + 1);
@@ -1504,25 +1520,36 @@ public:
 				buf[i] = buf[i + 3];
 			}
 
-			res = hid_write(handle, buf, sizeof(*hdr) + sizeof(*pkt));
-
-			res = hid_read_timeout(handle, buf, sizeof(buf), 1000);
-			if (res == 0)
-			{
+			if (hid_write(handle, buf, sizeof(*hdr) + sizeof(*pkt)) < 0) {
 				return false;
 			}
 
-			if ((*(uint16_t*)&buf[0xD] == 0x1090) && (*(uint32_t*)&buf[0xF] == offset)) {
-				break;
-			}
-		}
-		if (res >= 0x14 + read_len) {
-			for (int i = 0; i < read_len; i++) {
-				test_buf[i] = buf[0x14 + i];
-			}
-		}
+			// Standard 0x30 input reports can arrive continuously while the 0x21
+			// subcommand reply is pending. Read a bounded number of reports before
+			// retrying the command so calibration can never block forever.
+			for (int report_attempt = 0; report_attempt < max_reports_per_attempt; ++report_attempt) {
+				const int res = hid_read_timeout(handle, buf, sizeof(buf), 100);
+				if (res < 0) {
+					return false;
+				}
+				if (res == 0) {
+					break;
+				}
+				if (res < 0x14 + read_len || buf[0xD] != 0x90 || buf[0xE] != 0x10) {
+					continue;
+				}
 
-		return true;
+				uint32_t response_offset = 0;
+				memcpy(&response_offset, &buf[0xF], sizeof(response_offset));
+				if (response_offset != offset) {
+					continue;
+				}
+
+				memcpy(test_buf, &buf[0x14], read_len);
+				return true;
+			}
+		}
+		return false;
 	}
 
 	int write_spi_data(uint32_t offset, const uint8_t write_len, uint8_t* test_buf) {
