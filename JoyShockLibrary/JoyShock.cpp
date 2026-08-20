@@ -1497,8 +1497,8 @@ public:
 	// SPI (@CTCaer):
 	bool get_spi_data(uint32_t offset, const uint8_t read_len, uint8_t *test_buf) {
 		uint8_t buf[0x100];
-		constexpr int max_command_attempts = 3;
-		constexpr int max_reports_per_attempt = 120;
+		constexpr int max_command_attempts = 2;
+		constexpr int max_reports_per_attempt = 20;
 		for (int command_attempt = 0; command_attempt < max_command_attempts; ++command_attempt) {
 			memset(buf, 0, sizeof(buf));
 			auto hdr = (brcm_hdr *)buf;

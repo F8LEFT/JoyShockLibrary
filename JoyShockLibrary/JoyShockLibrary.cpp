@@ -316,6 +316,16 @@ int JslConnectDevices()
 			isSameController = isSwitch == (currentJc->controller_type == ControllerType::n_switch);
 		}
 		printf("path: %s\n", cur_dev->path);
+		// A connected device already has a polling thread and an open HID handle.
+		// Reopening it on every hot-plug scan interrupts input and can deadlock while
+		// the old thread is inside controller initialisation. The polling thread
+		// removes disconnected entries, after which a later scan opens the path.
+		if (isSameController && currentJc->thread != nullptr && !currentJc->cancel_thread)
+		{
+			printf("\talready connected; keeping existing handle\n");
+			cur_dev = cur_dev->next;
+			continue;
+		}
 
 		hid_device* handle = hid_open_path(cur_dev->path);
 		if (handle != nullptr)
